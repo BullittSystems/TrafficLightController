@@ -40,11 +40,11 @@ struct Result {
 };
 
 // Serialize GET /api/wifi: {"networks":[{"ssid"}], "session", "connected", "max"}.
-// Empty snapshot strings become null.
+// Empty snapshot strings become null. Copies the strings, so doc may outlive snap.
 void writeNetworks(JsonDocument& doc, const WifiSnapshot& snap);
 
-// POST /api/wifi/add: {"ssid": string, "password"?: string}. Password defaults to
-// "" (open network).
+// POST /api/wifi/add: {"ssid": string, "password"?: string}. password is null when
+// absent, as opposed to "" (open network); see KnownNetworks::add().
 Result parseAdd(JsonObjectConst obj, const char*& ssid, const char*& password);
 
 // POST /api/wifi/forget: {"ssid": string}.

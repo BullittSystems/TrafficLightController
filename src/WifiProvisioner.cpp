@@ -275,11 +275,12 @@ void WifiProvisioner::rescanFromPortal() {
 void WifiProvisioner::captureProvisionedNetwork() {
     // Append the network just entered in the portal. If the list is full, never
     // evict silently: keep it for this session only and let the user decide what to
-    // drop via the API.
+    // drop via the API. Same if it could not be written to flash.
     const String ssid = WiFi.SSID();
     const String pass = WiFi.psk();
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    switch (networks_.add(ssid.c_str(), pass.c_str())) {
+    const KnownNetworks::AddResult result = networks_.add(ssid.c_str(), pass.c_str());
+    switch (result) {
         case KnownNetworks::AddResult::Added:
         case KnownNetworks::AddResult::Updated:
             hasSession_ = false;
@@ -287,12 +288,15 @@ void WifiProvisioner::captureProvisionedNetwork() {
                           static_cast<unsigned>(networks_.count()));
             break;
         case KnownNetworks::AddResult::Full:
+        case KnownNetworks::AddResult::StorageFailed:
             strncpy(session_.ssid, ssid.c_str(), sizeof(session_.ssid) - 1);
             session_.ssid[sizeof(session_.ssid) - 1] = '\0';
             strncpy(session_.password, pass.c_str(), sizeof(session_.password) - 1);
             session_.password[sizeof(session_.password) - 1] = '\0';
             hasSession_                                      = true;
-            Serial.printf("WiFi: list full, '%s' kept for this session only\n", ssid.c_str());
+            Serial.printf("WiFi: %s, '%s' kept for this session only\n",
+                          result == KnownNetworks::AddResult::Full ? "list full" : "could not save",
+                          ssid.c_str());
             break;
         default:
             Serial.printf("WiFi: connected to '%s' but could not save it\n", ssid.c_str());
@@ -331,11 +335,11 @@ KnownNetworks::AddResult WifiProvisioner::addNetwork(const char* ssid, const cha
     return result;
 }
 
-bool WifiProvisioner::forgetNetwork(const char* ssid) {
+KnownNetworks::ForgetResult WifiProvisioner::forgetNetwork(const char* ssid) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool forgotten = networks_.forget(ssid);
+    const KnownNetworks::ForgetResult result = networks_.forget(ssid);
     xSemaphoreGive(mutex_);
-    return forgotten;
+    return result;
 }
 
 WifiProvisioner::KeepResult WifiProvisioner::keepSessionNetwork(const char* replaceSsid) {
@@ -360,6 +364,9 @@ WifiProvisioner::KeepResult WifiProvisioner::keepSessionNetwork(const char* repl
             case KnownNetworks::AddResult::NotFound:
                 keep = KeepResult::NotFound;
                 break;
+            case KnownNetworks::AddResult::StorageFailed:
+                keep = KeepResult::StorageFailed;
+                break;
             default:
                 keep = KeepResult::Invalid;
                 break;
@@ -373,13 +380,14 @@ bool WifiProvisioner::isConnected() const {
     return WiFi.status() == WL_CONNECTED;
 }
 
-void WifiProvisioner::resetCredentials() {
+bool WifiProvisioner::resetCredentials() {
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    networks_.clear();
-    session_    = {};
-    hasSession_ = false;
+    const bool cleared = networks_.clear();
+    session_           = {};
+    hasSession_        = false;
     xSemaphoreGive(mutex_);
     wm.resetSettings();
+    return cleared;
 }
 
 void WifiProvisioner::logStatusChange() {

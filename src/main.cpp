@@ -60,7 +60,9 @@ static void resetWifiAndRestart() {
         lamps.set(Lamp::Green, on);
         delay(150);
     }
-    wifi.resetCredentials();
+    if (!wifi.resetCredentials()) {
+        Serial.println("Wi-Fi reset: could not clear the saved networks");
+    }
     delay(200);
     ESP.restart();
 }

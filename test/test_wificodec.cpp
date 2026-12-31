@@ -45,6 +45,21 @@ TEST(WifiCodecTest, WriteNetworksShape) {
     EXPECT_EQ(body.find("password"), std::string::npos);
 }
 
+TEST(WifiCodecTest, WriteNetworksCopiesTheSnapshot) {
+    WifiSnapshot snap = {};
+    snap.count        = 1;
+    strcpy(snap.ssids[0], "Home");
+    strcpy(snap.session, "Cafe");
+    strcpy(snap.connected, "Cafe");
+
+    JsonDocument doc;
+    writeNetworks(doc, snap);
+    memset(&snap, 'X', sizeof(snap));  // callers pass a temporary
+    EXPECT_STREQ(doc["networks"][0]["ssid"], "Home");
+    EXPECT_STREQ(doc["session"], "Cafe");
+    EXPECT_STREQ(doc["connected"], "Cafe");
+}
+
 TEST(WifiCodecTest, WriteNetworksEmptyUsesNulls) {
     const WifiSnapshot snap = {};
     JsonDocument doc;
@@ -65,8 +80,16 @@ TEST(WifiCodecTest, ParseAdd) {
     });
 }
 
-TEST(WifiCodecTest, ParseAddDefaultsToOpenNetwork) {
-    withObject(R"({"ssid":"Open"})", [](JsonObjectConst obj) {
+TEST(WifiCodecTest, ParseAddTellsAbsentPasswordFromEmpty) {
+    for (const char* body : {R"({"ssid":"Open"})", R"({"ssid":"Open","password":null})"}) {
+        withObject(body, [](JsonObjectConst obj) {
+            const char* ssid = nullptr;
+            const char* pass = "sentinel";
+            ASSERT_TRUE(parseAdd(obj, ssid, pass).ok);
+            EXPECT_EQ(pass, nullptr);
+        });
+    }
+    withObject(R"({"ssid":"Open","password":""})", [](JsonObjectConst obj) {
         const char* ssid = nullptr;
         const char* pass = nullptr;
         ASSERT_TRUE(parseAdd(obj, ssid, pass).ok);

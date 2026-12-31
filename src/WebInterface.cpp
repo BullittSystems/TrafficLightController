@@ -232,7 +232,10 @@ const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
   $('addNet').addEventListener('submit', async (e) => {
     e.preventDefault();
     const a = e.target;
-    if (await wifiPost('/api/wifi/add', { ssid: a.ssid.value, password: a.password.value })) {
+    // Leave a blank password out, so it can't erase the one saved for this network.
+    const net = { ssid: a.ssid.value };
+    if (a.password.value) net.password = a.password.value;
+    if (await wifiPost('/api/wifi/add', net)) {
       a.reset();
     }
   });
@@ -517,6 +520,12 @@ void WebInterface::handlePostWifiAdd(AsyncWebServerRequest* request, JsonVariant
         case KnownNetworks::AddResult::Full:
             sendError(request, 409, "network list full; forget one first");
             break;
+        case KnownNetworks::AddResult::PasswordRequired:
+            sendError(request, 400, "network already saved; password required to change it");
+            break;
+        case KnownNetworks::AddResult::StorageFailed:
+            sendError(request, 500, "could not save to flash");
+            break;
         default:
             sendError(request, 400, "invalid ssid or password");
             break;
@@ -534,11 +543,17 @@ void WebInterface::handlePostWifiForget(AsyncWebServerRequest* request, JsonVari
         return;
     }
 
-    if (!wifi_.forgetNetwork(ssid)) {
-        sendError(request, 404, "network not found");
-        return;
+    switch (wifi_.forgetNetwork(ssid)) {
+        case KnownNetworks::ForgetResult::Forgotten:
+            handleGetWifi(request);
+            break;
+        case KnownNetworks::ForgetResult::NotFound:
+            sendError(request, 404, "network not found");
+            break;
+        case KnownNetworks::ForgetResult::StorageFailed:
+            sendError(request, 500, "could not save to flash");
+            break;
     }
-    handleGetWifi(request);
 }
 
 void WebInterface::handlePostWifiKeep(AsyncWebServerRequest* request, JsonVariant& json) {
@@ -564,6 +579,9 @@ void WebInterface::handlePostWifiKeep(AsyncWebServerRequest* request, JsonVarian
             break;
         case WifiProvisioner::KeepResult::NotFound:
             sendError(request, 404, "replace target not found");
+            break;
+        case WifiProvisioner::KeepResult::StorageFailed:
+            sendError(request, 500, "could not save to flash");
             break;
         default:
             sendError(request, 400, "invalid network");

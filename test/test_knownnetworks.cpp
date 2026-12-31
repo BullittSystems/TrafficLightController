@@ -11,7 +11,8 @@
 #include "KnownNetworks.h"
 #include "Preferences.h"
 
-using AddResult = KnownNetworks::AddResult;
+using AddResult    = KnownNetworks::AddResult;
+using ForgetResult = KnownNetworks::ForgetResult;
 
 class KnownNetworksTest : public ::testing::Test {
   protected:
@@ -96,11 +97,11 @@ TEST_F(KnownNetworksTest, ReplaceWithAlreadyKnownSsidJustUpdatesIt) {
 
 TEST_F(KnownNetworksTest, ForgetRemovesAndCompacts) {
     fill(3);  // order: net0, net1, net2
-    EXPECT_TRUE(nets.forget("net1"));
+    EXPECT_EQ(nets.forget("net1"), ForgetResult::Forgotten);
     ASSERT_EQ(nets.count(), 2);
     EXPECT_STREQ(nets.at(0).ssid, "net0");
     EXPECT_STREQ(nets.at(1).ssid, "net2");
-    EXPECT_FALSE(nets.forget("nope"));
+    EXPECT_EQ(nets.forget("nope"), ForgetResult::NotFound);
 }
 
 TEST_F(KnownNetworksTest, RejectsInvalidCredentials) {
@@ -131,20 +132,165 @@ TEST_F(KnownNetworksTest, PersistsAcrossReload) {
     EXPECT_STREQ(reloaded.at(1).password, "workpass1");
 }
 
-TEST_F(KnownNetworksTest, ForgetDoesNotLeaveStalePasswordInStorage) {
+// Checks the stored record only: on a real device NVS may keep the old bytes in flash
+// until the page is reclaimed.
+TEST_F(KnownNetworksTest, ForgetRemovesPasswordFromStoredRecord) {
     nets.add("home", "homepass1");
+    nets.add("work", "workpass1");
     nets.forget("home");
-    // Slot 0 must be gone from NVS, not just hidden by the count.
-    Preferences prefs;
-    prefs.begin("tlwifi", true);
-    EXPECT_FALSE(prefs.isKey("p0"));
+    nets.forget("work");
+    const std::string& stored = mock_prefs_bytes.at("tlwifi/list");
+    EXPECT_EQ(stored.find("homepass1"), std::string::npos);
+    EXPECT_EQ(stored.find("workpass1"), std::string::npos);
 }
 
 TEST_F(KnownNetworksTest, ClearEmptiesAndPersists) {
     fill(3);
-    nets.clear();
+    EXPECT_TRUE(nets.clear());
     EXPECT_EQ(nets.count(), 0);
     KnownNetworks reloaded;
     reloaded.load();
     EXPECT_EQ(reloaded.count(), 0);
+}
+
+TEST_F(KnownNetworksTest, MissingPasswordNeverErasesASavedOne) {
+    nets.add("home", "homepass1");
+    EXPECT_EQ(nets.add("home", nullptr), AddResult::PasswordRequired);
+    EXPECT_STREQ(nets.at(0).password, "homepass1");
+    EXPECT_EQ(nets.add("home", ""), AddResult::Updated);  // explicitly open
+    EXPECT_STREQ(nets.at(0).password, "");
+}
+
+TEST_F(KnownNetworksTest, MissingPasswordAddsNewNetworkAsOpen) {
+    EXPECT_EQ(nets.add("cafe", nullptr), AddResult::Added);
+    EXPECT_STREQ(nets.at(0).password, "");
+}
+
+TEST_F(KnownNetworksTest, FailedWritesReportAndChangeNothing) {
+    fill(2);
+    const std::string before = mock_prefs_bytes.at("tlwifi/list");
+
+    mock_prefs_fail_writes = true;
+    EXPECT_EQ(nets.add("extra", "extrapass"), AddResult::StorageFailed);
+    EXPECT_EQ(nets.add("net0", "changedpass"), AddResult::StorageFailed);
+    EXPECT_EQ(nets.replace("net0", "extra", "extrapass"), AddResult::StorageFailed);
+    EXPECT_EQ(nets.forget("net0"), ForgetResult::StorageFailed);
+    EXPECT_FALSE(nets.clear());
+
+    ASSERT_EQ(nets.count(), 2);
+    EXPECT_STREQ(nets.at(0).ssid, "net0");
+    EXPECT_STREQ(nets.at(0).password, "password");
+    EXPECT_EQ(mock_prefs_bytes.at("tlwifi/list"), before);
+
+    mock_prefs_fail_writes = false;  // a retry is not skipped as "unchanged"
+    EXPECT_EQ(nets.add("net0", "changedpass"), AddResult::Updated);
+    KnownNetworks reloaded;
+    reloaded.load();
+    EXPECT_STREQ(reloaded.at(0).password, "changedpass");
+}
+
+TEST_F(KnownNetworksTest, FailedOpenReportsStorageFailure) {
+    mock_prefs_fail_begin = true;
+    EXPECT_EQ(nets.add("home", "homepass1"), AddResult::StorageFailed);
+    EXPECT_EQ(nets.count(), 0);
+}
+
+TEST_F(KnownNetworksTest, StoresTheWholeListAsOneRecord) {
+    fill(3);
+    nets.forget("net0");
+    EXPECT_EQ(mock_prefs_bytes.size(), 1u);
+    EXPECT_TRUE(mock_prefs_store.empty());
+    EXPECT_TRUE(mock_prefs_strings.empty());
+}
+
+// Stored layout: version byte, count byte, then 33 + 65 bytes per network.
+TEST_F(KnownNetworksTest, LoadRejectsAnUnusableRecord) {
+    fill(2);
+    const std::string good = mock_prefs_bytes.at("tlwifi/list");
+    std::string badVersion = good;
+    badVersion[0]          = 99;
+    std::string badCount   = good;
+    badCount[1]            = MAX_KNOWN_NETWORKS + 1;
+
+    for (const std::string& bad : {good.substr(0, good.size() - 1), badVersion, badCount}) {
+        mock_prefs_bytes["tlwifi/list"] = bad;
+        KnownNetworks reloaded;
+        reloaded.load();
+        EXPECT_EQ(reloaded.count(), 0);
+    }
+}
+
+TEST_F(KnownNetworksTest, LoadDropsMalformedEntries) {
+    fill(3);
+    std::string& stored = mock_prefs_bytes.at("tlwifi/list");
+    stored[2]           = '\0';                             // net0: empty SSID
+    stored.replace(2 + 98 + 33, 65, std::string(65, 'a'));  // net1: password not terminated
+    KnownNetworks reloaded;
+    reloaded.load();
+    ASSERT_EQ(reloaded.count(), 1);
+    EXPECT_STREQ(reloaded.at(0).ssid, "net2");
+}
+
+// ---- Conversion from older firmware (one key per field) ----
+
+namespace {
+void storeLegacy(int count) {
+    Preferences prefs;
+    prefs.begin("tlwifi");
+    prefs.putUChar("count", static_cast<uint8_t>(count));
+    for (int i = 0; i < count; i++) {
+        const std::string n = std::to_string(i);
+        prefs.putString(("s" + n).c_str(), ("old" + n).c_str());
+        prefs.putString(("p" + n).c_str(), ("oldpass0" + n).c_str());
+    }
+}
+}  // namespace
+
+TEST_F(KnownNetworksTest, ConvertsLegacyListAndRemovesOldKeys) {
+    storeLegacy(MAX_KNOWN_NETWORKS);
+    nets.load();
+    ASSERT_EQ(nets.count(), MAX_KNOWN_NETWORKS);
+    EXPECT_STREQ(nets.at(4).ssid, "old4");
+    EXPECT_STREQ(nets.at(4).password, "oldpass04");
+    EXPECT_TRUE(mock_prefs_store.empty());
+    EXPECT_TRUE(mock_prefs_strings.empty());
+
+    KnownNetworks reloaded;
+    reloaded.load();
+    EXPECT_EQ(reloaded.count(), MAX_KNOWN_NETWORKS);
+}
+
+TEST_F(KnownNetworksTest, LegacyEntryWithoutPasswordKeyIsNotTreatedAsOpen) {
+    storeLegacy(2);
+    mock_prefs_strings.erase("tlwifi/p0");
+    mock_prefs_strings["tlwifi/p1"] = "";  // a real open network
+    nets.load();
+    ASSERT_EQ(nets.count(), 1);
+    EXPECT_STREQ(nets.at(0).ssid, "old1");
+    EXPECT_STREQ(nets.at(0).password, "");
+}
+
+TEST_F(KnownNetworksTest, FailedConversionKeepsLegacyKeysAndStillLoads) {
+    storeLegacy(2);
+    mock_prefs_fail_writes = true;
+    nets.load();
+    EXPECT_EQ(nets.count(), 2);
+    EXPECT_EQ(mock_prefs_strings.size(), 4u);
+    EXPECT_TRUE(mock_prefs_bytes.empty());
+
+    mock_prefs_fail_writes = false;
+    KnownNetworks reloaded;
+    reloaded.load();
+    EXPECT_EQ(reloaded.count(), 2);
+    EXPECT_TRUE(mock_prefs_strings.empty());
+}
+
+TEST_F(KnownNetworksTest, LeftoverLegacyKeysNeverOverrideTheNewList) {
+    nets.add("home", "homepass1");
+    storeLegacy(2);
+    KnownNetworks reloaded;
+    reloaded.load();
+    ASSERT_EQ(reloaded.count(), 1);
+    EXPECT_STREQ(reloaded.at(0).ssid, "home");
+    EXPECT_TRUE(mock_prefs_strings.empty());
 }

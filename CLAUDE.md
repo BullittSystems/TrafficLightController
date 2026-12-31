@@ -66,7 +66,9 @@ Decoupled layers; lamp behavior never depends on the network.
 - `KnownNetworks`: up to 5 saved Wi-Fi networks in NVS namespace `tlwifi`, in
   stable insertion order. **Never reordered or auto-evicted**: connecting writes
   nothing; the list is only written when edited (add/replace/forget). A full list
-  returns `Full`. Fixed storage, no Wi-Fi deps, unit-tested.
+  returns `Full`. Saved as one versioned NVS record, so a power cut or failed write
+  leaves the old list intact; edits report `StorageFailed`. `load()` converts the older
+  one-key-per-field format once. Fixed storage, no Wi-Fi deps, unit-tested.
 - `WifiProvisioner`: non-blocking state machine: async scan → connect to the
   strongest known network in range → else WiFiManager portal `TrafficLight-Setup`.
   Portal saves are **appended** to `KnownNetworks`; if the list is full, the network
@@ -142,7 +144,8 @@ POST containing `mode` (the web UI's Save always does). A settings POST without
 - `/api/settings` (GET/POST JSON): full config incl. mode.
 - `/api/wifi` (GET) lists saved SSIDs, the session network, and the connected SSID.
   POST JSON `/api/wifi/{add,forget,keep}` edit the list (409 full, 404 unknown, 400
-  invalid). POST `/api/wifi/reset` returns 202; `loop()` then forgets all and restarts.
+  invalid or an already saved SSID without a password, 500 flash write failed). POST
+  `/api/wifi/reset` returns 202; `loop()` then forgets all and restarts.
 
 Durations clamp to 100..600000 ms server-side.
 

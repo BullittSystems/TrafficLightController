@@ -40,7 +40,7 @@
 // task while the list-editing methods are called from web handlers (AsyncTCP task).
 class WifiProvisioner {
   public:
-    enum class KeepResult : uint8_t { Kept, NoSession, Full, NotFound, Invalid };
+    enum class KeepResult : uint8_t { Kept, NoSession, Full, NotFound, Invalid, StorageFailed };
 
     WifiProvisioner();
 
@@ -54,8 +54,8 @@ class WifiProvisioner {
     bool isConnected() const;
 
     // Forget every saved network and any session network. The next boot has none,
-    // so provisioning opens.
-    void resetCredentials();
+    // so provisioning opens. Returns false if the saved list could not be cleared.
+    bool resetCredentials();
 
     // Make the next boot open the portal instead of connecting, keeping the saved
     // list. Survives a software restart only (RTC memory, no flash write). The
@@ -71,7 +71,7 @@ class WifiProvisioner {
     KnownNetworks::AddResult addNetwork(const char* ssid, const char* password);
 
     // Remove a saved network. An active connection to it stays up until it drops.
-    bool forgetNetwork(const char* ssid);
+    KnownNetworks::ForgetResult forgetNetwork(const char* ssid);
 
     // Persist the session network: appended if there is room (replaceSsid null),
     // otherwise written over replaceSsid in place.

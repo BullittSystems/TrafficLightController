@@ -236,6 +236,8 @@ if [[ "$saved" -lt 5 ]]; then
     req POST /api/wifi/add "{\"ssid\":\"$TEST_SSID\",\"password\":\"test-pass-123\"}"
     check "add network" 200 "\"ssid\":\"$TEST_SSID\""
     check_absent "added password not echoed" 'test-pass-123'
+    req POST /api/wifi/add "{\"ssid\":\"$TEST_SSID\"}"
+    check "saved network needs a password to change" 400 '"error"'
     req POST /api/wifi/forget "{\"ssid\":\"$TEST_SSID\"}"
     check "forget network" 200
     check_absent "network gone" "$TEST_SSID"

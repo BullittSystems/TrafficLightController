@@ -263,12 +263,13 @@ pattern actually running (the override's if there is one); `lit` is `off`, `red`
 ### Wi-Fi networks
 
 Passwords are write-only: no response ever includes one. POST routes take a JSON
-body (`Content-Type: application/json`).
+body (`Content-Type: application/json`). They return 500, changing nothing, if the list
+cannot be written to flash.
 
 | Method | Path | Body | Description |
 |--------|------|------|-------------|
 | GET | `/api/wifi` | | Saved SSIDs, temporary (`session`) and `connected` SSID |
-| POST | `/api/wifi/add` | `{"ssid","password"?}` | Save a network (409 if full) |
+| POST | `/api/wifi/add` | `{"ssid","password"?}` | Save a network (409 if full). Without `password`: open if new, 400 if already saved |
 | POST | `/api/wifi/forget` | `{"ssid"}` | Remove a saved network (404 if unknown) |
 | POST | `/api/wifi/keep` | `{"replace"?}` | Save the temporary network; `replace` is required when full |
 | POST | `/api/wifi/reset` | | Forget all networks and restart into the portal (202) |
