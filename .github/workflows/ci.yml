@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   ci:
-    uses: BullittSystems/embedded-workflows/.github/workflows/platformio-ci.yml@bd3598ad03e152a416b93d7bb9832eaf502e2413
+    uses: BullittSystems/embedded-workflows/.github/workflows/platformio-ci.yml@v1.0.0
     with:
       environments: esp32-c3-supermini esp32-d1-mini
       test_environment: native
