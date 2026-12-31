@@ -80,6 +80,9 @@ class WifiProvisioner {
   private:
     enum class State : uint8_t { Scanning, Connecting, Connected, Portal };
 
+    // Save the network the core kept in its own slot, if no list was ever stored. True if
+    // the core's copy is no longer needed. Call with the mutex held.
+    bool adoptCoreNetwork();
     void enter(State state);
     void startScanOrPortal();
     void connectToBestScanResult(int16_t found);

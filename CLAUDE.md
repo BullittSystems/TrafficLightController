@@ -73,9 +73,10 @@ Decoupled layers; lamp behavior never depends on the network.
   strongest known network in range → else WiFiManager portal `TrafficLight-Setup`.
   Portal saves are **appended** to `KnownNetworks`; if the list is full, the network
   becomes a RAM-only **session network** (used until reboot, also a rescan
-  candidate) that the user can persist via `keepSessionNetwork(replaceSsid)`. `WiFi.persistent
-  (false)`: the list is the only store (a pre-existing core-saved network is migrated
-  once, then the core slot is wiped). `resetCredentials()` clears the list. In the
+  candidate) that the user can persist via `keepSessionNetwork(replaceSsid)`. The
+  list is the only store: `begin()` wipes the core's own NVS slot, then switches the
+  driver to RAM storage. The slot is adopted first only if no list was ever stored, so
+  a forgotten network cannot come back. `resetCredentials()` clears the list. In the
   `Portal` state it rescans every `WIFI_PORTAL_RESCAN_MS` (async, portal stays up) and
   leaves for a saved network in range; skipped while a station is on the AP or there
   are no candidates. The first rescan waits `WIFI_PORTAL_GRACE_MS` for a

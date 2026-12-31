@@ -80,7 +80,8 @@ void KnownNetworks::appendIfValid(List& list, const KnownNetwork& net) {
 void KnownNetworks::load() {
     static_assert(sizeof(List) == 2 + MAX_KNOWN_NETWORKS * sizeof(KnownNetwork),
                   "List is stored as is and must not contain padding");
-    list_ = {};
+    list_      = {};
+    wasStored_ = false;
     Preferences prefs;
     if (!prefs.begin(NAMESPACE, /*readOnly=*/true)) {
         return;  // namespace not created yet (first boot / after erase)
@@ -91,6 +92,7 @@ void KnownNetworks::load() {
     const bool readable =
         hasList && prefs.getBytes(KEY_LIST, &stored, sizeof(stored)) == sizeof(stored);
     prefs.end();
+    wasStored_ = hasList || hasLegacy;
 
     if (readable && stored.version == LIST_VERSION && stored.count <= MAX_KNOWN_NETWORKS) {
         for (uint8_t i = 0; i < stored.count; i++) {

@@ -231,6 +231,18 @@ TEST_F(KnownNetworksTest, LoadDropsMalformedEntries) {
     EXPECT_STREQ(reloaded.at(0).ssid, "net2");
 }
 
+TEST_F(KnownNetworksTest, WasStoredTellsForgottenFromNeverSaved) {
+    nets.load();
+    EXPECT_FALSE(nets.wasStored());  // new device
+
+    nets.add("home", "homepass1");
+    nets.forget("home");
+    KnownNetworks reloaded;
+    reloaded.load();
+    EXPECT_EQ(reloaded.count(), 0);
+    EXPECT_TRUE(reloaded.wasStored());
+}
+
 // ---- Conversion from older firmware (one key per field) ----
 
 namespace {
@@ -293,4 +305,11 @@ TEST_F(KnownNetworksTest, LeftoverLegacyKeysNeverOverrideTheNewList) {
     ASSERT_EQ(reloaded.count(), 1);
     EXPECT_STREQ(reloaded.at(0).ssid, "home");
     EXPECT_TRUE(mock_prefs_strings.empty());
+}
+
+TEST_F(KnownNetworksTest, EmptyLegacyListCountsAsStored) {
+    storeLegacy(0);
+    nets.load();
+    EXPECT_EQ(nets.count(), 0);
+    EXPECT_TRUE(nets.wasStored());
 }

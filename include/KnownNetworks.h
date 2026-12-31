@@ -87,6 +87,10 @@ class KnownNetworks {
     // Index of the SSID in the list, or -1.
     int find(const char* ssid) const;
 
+    // True if load() found a list, even an empty one. Tells a device whose networks
+    // were all forgotten from one that never had a list.
+    bool wasStored() const { return wasStored_; }
+
     uint8_t count() const { return list_.count; }
     const KnownNetwork& at(uint8_t index) const { return list_.nets[index]; }
 
@@ -107,5 +111,6 @@ class KnownNetworks {
     static List readLegacy();
     static void removeLegacy();
 
-    List list_ = {};
+    List list_      = {};
+    bool wasStored_ = false;
 };
