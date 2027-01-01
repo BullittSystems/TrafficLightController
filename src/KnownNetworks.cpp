@@ -30,11 +30,15 @@
 
 namespace {
 // Kept in its own namespace, apart from the app settings, since it holds secrets.
-constexpr char NAMESPACE[] = "tlwifi";
-constexpr char KEY_COUNT[] = "count";
+constexpr char NAMESPACE[]     = "tlwifi";
+constexpr char KEY_LIST[]      = "list";
+constexpr uint8_t LIST_VERSION = 1;
 
-// NVS keys "s0".."s4" (SSID) and "p0".."p4" (password).
-void keyFor(char* out, size_t len, char prefix, uint8_t index) {
+// Older firmware stored one key per field: "count", "s0".."s4" (SSID) and "p0".."p4"
+// (password).
+constexpr char KEY_LEGACY_COUNT[] = "count";
+
+void legacyKey(char* out, size_t len, char prefix, uint8_t index) {
     snprintf(out, len, "%c%u", prefix, static_cast<unsigned>(index));
 }
 
@@ -65,60 +69,118 @@ bool KnownNetworks::validPassword(const char* password) {
     return false;
 }
 
+void KnownNetworks::appendIfValid(List& list, const KnownNetwork& net) {
+    const bool terminated =
+        net.ssid[sizeof(net.ssid) - 1] == '\0' && net.password[sizeof(net.password) - 1] == '\0';
+    if (terminated && validSsid(net.ssid) && validPassword(net.password)) {
+        list.nets[list.count++] = net;
+    }
+}
+
 void KnownNetworks::load() {
+    static_assert(sizeof(List) == 2 + MAX_KNOWN_NETWORKS * sizeof(KnownNetwork),
+                  "List is stored as is and must not contain padding");
+    list_      = {};
+    wasStored_ = false;
     Preferences prefs;
-    count_ = 0;
     if (!prefs.begin(NAMESPACE, /*readOnly=*/true)) {
         return;  // namespace not created yet (first boot / after erase)
     }
-    uint8_t stored = prefs.getUChar(KEY_COUNT, 0);
+    const bool hasList   = prefs.isKey(KEY_LIST);
+    const bool hasLegacy = prefs.isKey(KEY_LEGACY_COUNT);
+    List stored          = {};
+    const bool readable =
+        hasList && prefs.getBytes(KEY_LIST, &stored, sizeof(stored)) == sizeof(stored);
+    prefs.end();
+    wasStored_ = hasList || hasLegacy;
+
+    if (readable && stored.version == LIST_VERSION && stored.count <= MAX_KNOWN_NETWORKS) {
+        for (uint8_t i = 0; i < stored.count; i++) {
+            appendIfValid(list_, stored.nets[i]);
+        }
+    }
+
+    if (!hasLegacy) {
+        return;
+    }
+    if (!hasList) {
+        List legacy = readLegacy();
+        if (!commit(legacy)) {
+            list_ = legacy;  // still usable; the conversion is retried on the next boot
+            return;
+        }
+    }
+    removeLegacy();  // also finishes a cleanup that lost power part way
+}
+
+KnownNetworks::List KnownNetworks::readLegacy() {
+    List list = {};
+    Preferences prefs;
+    if (!prefs.begin(NAMESPACE, /*readOnly=*/true)) {
+        return list;
+    }
+    uint8_t stored = prefs.getUChar(KEY_LEGACY_COUNT, 0);
     if (stored > MAX_KNOWN_NETWORKS) {
         stored = MAX_KNOWN_NETWORKS;
     }
-
     for (uint8_t i = 0; i < stored; i++) {
-        char key[8];
+        char sKey[8];
+        char pKey[8];
         KnownNetwork net = {};
-        keyFor(key, sizeof(key), 's', i);
-        prefs.getString(key, net.ssid, sizeof(net.ssid));
-        keyFor(key, sizeof(key), 'p', i);
-        prefs.getString(key, net.password, sizeof(net.password));
-        if (validSsid(net.ssid) && validPassword(net.password)) {
-            nets_[count_++] = net;  // compacts past any malformed entries
+        legacyKey(sKey, sizeof(sKey), 's', i);
+        legacyKey(pKey, sizeof(pKey), 'p', i);
+        // getString() counts the terminator, so 0 means missing or unreadable, not an
+        // empty password. Such an entry must not turn into an open network.
+        if (prefs.getString(sKey, net.ssid, sizeof(net.ssid)) > 0 &&
+            prefs.getString(pKey, net.password, sizeof(net.password)) > 0) {
+            appendIfValid(list, net);
         }
+    }
+    prefs.end();
+    return list;
+}
+
+void KnownNetworks::removeLegacy() {
+    Preferences prefs;
+    if (!prefs.begin(NAMESPACE, /*readOnly=*/false)) {
+        return;
+    }
+    bool removed = true;
+    for (uint8_t i = 0; i < MAX_KNOWN_NETWORKS; i++) {
+        for (const char prefix : {'s', 'p'}) {
+            char key[8];
+            legacyKey(key, sizeof(key), prefix, i);
+            // isKey() guards against the core logging an error for absent keys.
+            if (prefs.isKey(key) && !prefs.remove(key)) {
+                removed = false;
+            }
+        }
+    }
+    // Last, and only if the rest is gone: load() uses it to detect leftovers.
+    if (removed) {
+        prefs.remove(KEY_LEGACY_COUNT);
     }
     prefs.end();
 }
 
-void KnownNetworks::save() const {
+bool KnownNetworks::commit(List& next) {
+    next.version = LIST_VERSION;
     Preferences prefs;
-    prefs.begin(NAMESPACE, /*readOnly=*/false);
-    prefs.putUChar(KEY_COUNT, count_);
-    for (uint8_t i = 0; i < MAX_KNOWN_NETWORKS; i++) {
-        char sKey[8];
-        char pKey[8];
-        keyFor(sKey, sizeof(sKey), 's', i);
-        keyFor(pKey, sizeof(pKey), 'p', i);
-        if (i < count_) {
-            prefs.putString(sKey, nets_[i].ssid);
-            prefs.putString(pKey, nets_[i].password);
-        } else {
-            // Drop vacated slots so a forgotten password does not linger in flash.
-            // isKey() guards against the core logging an error for absent keys.
-            if (prefs.isKey(sKey)) {
-                prefs.remove(sKey);
-            }
-            if (prefs.isKey(pKey)) {
-                prefs.remove(pKey);
-            }
-        }
+    if (!prefs.begin(NAMESPACE, /*readOnly=*/false)) {
+        return false;
     }
+    // One record, so NVS keeps either the old list or the new one, never a mix.
+    const bool saved = prefs.putBytes(KEY_LIST, &next, sizeof(next)) == sizeof(next);
     prefs.end();
+    if (saved) {
+        list_ = next;
+    }
+    return saved;
 }
 
 int KnownNetworks::find(const char* ssid) const {
-    for (uint8_t i = 0; i < count_; i++) {
-        if (strcmp(nets_[i].ssid, ssid) == 0) {
+    for (uint8_t i = 0; i < list_.count; i++) {
+        if (strcmp(list_.nets[i].ssid, ssid) == 0) {
             return i;
         }
     }
@@ -126,29 +188,35 @@ int KnownNetworks::find(const char* ssid) const {
 }
 
 KnownNetworks::AddResult KnownNetworks::add(const char* ssid, const char* password) {
-    if (!validSsid(ssid) || !validPassword(password)) {
+    if (!validSsid(ssid) || (password != nullptr && !validPassword(password))) {
         return AddResult::Invalid;
     }
 
     const int existing = find(ssid);
     if (existing >= 0) {
-        KnownNetwork& net = nets_[existing];
-        if (strcmp(net.password, password) != 0) {  // skip the write if unchanged
-            copyStr(net.password, sizeof(net.password), password);
-            save();
+        if (password == nullptr) {
+            return AddResult::PasswordRequired;
         }
-        return AddResult::Updated;
+        if (strcmp(list_.nets[existing].password, password) == 0) {
+            return AddResult::Updated;  // unchanged; skip the write
+        }
+        List next         = list_;
+        KnownNetwork& net = next.nets[existing];
+        net               = {};
+        copyStr(net.ssid, sizeof(net.ssid), ssid);
+        copyStr(net.password, sizeof(net.password), password);
+        return commit(next) ? AddResult::Updated : AddResult::StorageFailed;
     }
 
-    if (count_ == MAX_KNOWN_NETWORKS) {
+    if (list_.count == MAX_KNOWN_NETWORKS) {
         return AddResult::Full;
     }
 
-    copyStr(nets_[count_].ssid, sizeof(nets_[count_].ssid), ssid);
-    copyStr(nets_[count_].password, sizeof(nets_[count_].password), password);
-    count_++;
-    save();
-    return AddResult::Added;
+    List next         = list_;
+    KnownNetwork& net = next.nets[next.count++];
+    copyStr(net.ssid, sizeof(net.ssid), ssid);
+    copyStr(net.password, sizeof(net.password), password != nullptr ? password : "");
+    return commit(next) ? AddResult::Added : AddResult::StorageFailed;
 }
 
 KnownNetworks::AddResult KnownNetworks::replace(const char* oldSsid, const char* ssid,
@@ -164,30 +232,29 @@ KnownNetworks::AddResult KnownNetworks::replace(const char* oldSsid, const char*
     if (index < 0) {
         return AddResult::NotFound;
     }
-    copyStr(nets_[index].ssid, sizeof(nets_[index].ssid), ssid);
-    copyStr(nets_[index].password, sizeof(nets_[index].password), password);
-    save();
-    return AddResult::Added;
+    List next         = list_;
+    KnownNetwork& net = next.nets[index];
+    net               = {};
+    copyStr(net.ssid, sizeof(net.ssid), ssid);
+    copyStr(net.password, sizeof(net.password), password);
+    return commit(next) ? AddResult::Added : AddResult::StorageFailed;
 }
 
-bool KnownNetworks::forget(const char* ssid) {
+KnownNetworks::ForgetResult KnownNetworks::forget(const char* ssid) {
     const int index = find(ssid);
     if (index < 0) {
-        return false;
+        return ForgetResult::NotFound;
     }
-    for (uint8_t i = static_cast<uint8_t>(index); i + 1 < count_; i++) {
-        nets_[i] = nets_[i + 1];
+    List next = list_;
+    for (uint8_t i = static_cast<uint8_t>(index); i + 1 < next.count; i++) {
+        next.nets[i] = next.nets[i + 1];
     }
-    count_--;
-    nets_[count_] = {};
-    save();
-    return true;
+    next.count--;
+    next.nets[next.count] = {};
+    return commit(next) ? ForgetResult::Forgotten : ForgetResult::StorageFailed;
 }
 
-void KnownNetworks::clear() {
-    for (uint8_t i = 0; i < count_; i++) {
-        nets_[i] = {};
-    }
-    count_ = 0;
-    save();
+bool KnownNetworks::clear() {
+    List next = {};
+    return commit(next);
 }

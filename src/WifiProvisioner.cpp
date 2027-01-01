@@ -27,6 +27,7 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <esp_attr.h>
+#include <esp_wifi.h>
 #include <string.h>
 
 #include "config.h"
@@ -55,33 +56,32 @@ void WifiProvisioner::begin() {
 
     wm.setConfigPortalBlocking(false);
     wm.setConnectTimeout(WIFI_PORTAL_CONNECT_TIMEOUT_S);
+    // Otherwise closing the portal turns the core's credential storage back on, and it
+    // takes effect if the driver restarts for another portal.
+    wm.setRestorePersistent(false);
     WiFi.mode(WIFI_STA);
+
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    networks_.load();
+    const bool wipeCoreCopy = wm.getWiFiIsSaved() && adoptCoreNetwork();
+    xSemaphoreGive(mutex_);
+    if (wipeCoreCopy) {
+        wm.resetSettings();  // also turns the station off
+    }
+
+    // The list is the only store: stop the core from saving every network we join in
+    // its own NVS slot. persistent() alone is not enough, since it is only read when the
+    // driver starts, and the driver had to start with flash storage to wipe that slot.
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+    if (esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK) {
+        Serial.println("WiFi: could not turn off the core's credential storage");
+    }
 #ifdef TLC_BOARD_C3
     // The C3 SuperMini's antenna layout often fails to associate at full TX power;
     // capping it is the widely reported fix. Must follow WiFi.mode().
     WiFi.setTxPower(WIFI_POWER_8_5dBm);
 #endif
-
-    xSemaphoreTake(mutex_, portMAX_DELAY);
-    networks_.load();
-
-    // One-time migration: adopt the single network the core/WiFiManager saved before
-    // multi-network support existed, so an upgraded device stays connected.
-    if (networks_.count() == 0 && wm.getWiFiIsSaved()) {
-        const String ssid = wm.getWiFiSSID();
-        const String pass = wm.getWiFiPass();
-        if (networks_.add(ssid.c_str(), pass.c_str()) == KnownNetworks::AddResult::Added) {
-            Serial.printf("WiFi: migrated saved network '%s'\n", ssid.c_str());
-            // Clear the core's copy so the list is the only store; otherwise forgetting
-            // every network would be undone by re-migrating on the next boot.
-            wm.resetSettings();
-        }
-    }
-    xSemaphoreGive(mutex_);
-
-    // The list is the source of truth; don't also rewrite the core's single-network
-    // NVS slot every time we join a different network.
-    WiFi.persistent(false);
 
     if (portalRequested) {
         Serial.println("WiFi: portal requested (saved networks kept)");
@@ -89,6 +89,22 @@ void WifiProvisioner::begin() {
     } else {
         startScanOrPortal();
     }
+}
+
+bool WifiProvisioner::adoptCoreNetwork() {
+    // Firmware from before the saved list left its one network only in the core's slot.
+    // If a list was ever stored, the slot is just a leftover copy; adopting it would
+    // bring back a network the user has forgotten.
+    if (networks_.wasStored()) {
+        return true;
+    }
+    const String ssid = wm.getWiFiSSID();
+    const String pass = wm.getWiFiPass();
+    if (networks_.add(ssid.c_str(), pass.c_str()) != KnownNetworks::AddResult::Added) {
+        return false;  // keep the core's copy and try again on the next boot
+    }
+    Serial.printf("WiFi: migrated saved network '%s'\n", ssid.c_str());
+    return true;
 }
 
 void WifiProvisioner::requestPortalOnBoot() {
@@ -275,11 +291,12 @@ void WifiProvisioner::rescanFromPortal() {
 void WifiProvisioner::captureProvisionedNetwork() {
     // Append the network just entered in the portal. If the list is full, never
     // evict silently: keep it for this session only and let the user decide what to
-    // drop via the API.
+    // drop via the API. Same if it could not be written to flash.
     const String ssid = WiFi.SSID();
     const String pass = WiFi.psk();
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    switch (networks_.add(ssid.c_str(), pass.c_str())) {
+    const KnownNetworks::AddResult result = networks_.add(ssid.c_str(), pass.c_str());
+    switch (result) {
         case KnownNetworks::AddResult::Added:
         case KnownNetworks::AddResult::Updated:
             hasSession_ = false;
@@ -287,12 +304,15 @@ void WifiProvisioner::captureProvisionedNetwork() {
                           static_cast<unsigned>(networks_.count()));
             break;
         case KnownNetworks::AddResult::Full:
+        case KnownNetworks::AddResult::StorageFailed:
             strncpy(session_.ssid, ssid.c_str(), sizeof(session_.ssid) - 1);
             session_.ssid[sizeof(session_.ssid) - 1] = '\0';
             strncpy(session_.password, pass.c_str(), sizeof(session_.password) - 1);
             session_.password[sizeof(session_.password) - 1] = '\0';
             hasSession_                                      = true;
-            Serial.printf("WiFi: list full, '%s' kept for this session only\n", ssid.c_str());
+            Serial.printf("WiFi: %s, '%s' kept for this session only\n",
+                          result == KnownNetworks::AddResult::Full ? "list full" : "could not save",
+                          ssid.c_str());
             break;
         default:
             Serial.printf("WiFi: connected to '%s' but could not save it\n", ssid.c_str());
@@ -331,11 +351,11 @@ KnownNetworks::AddResult WifiProvisioner::addNetwork(const char* ssid, const cha
     return result;
 }
 
-bool WifiProvisioner::forgetNetwork(const char* ssid) {
+KnownNetworks::ForgetResult WifiProvisioner::forgetNetwork(const char* ssid) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool forgotten = networks_.forget(ssid);
+    const KnownNetworks::ForgetResult result = networks_.forget(ssid);
     xSemaphoreGive(mutex_);
-    return forgotten;
+    return result;
 }
 
 WifiProvisioner::KeepResult WifiProvisioner::keepSessionNetwork(const char* replaceSsid) {
@@ -360,6 +380,9 @@ WifiProvisioner::KeepResult WifiProvisioner::keepSessionNetwork(const char* repl
             case KnownNetworks::AddResult::NotFound:
                 keep = KeepResult::NotFound;
                 break;
+            case KnownNetworks::AddResult::StorageFailed:
+                keep = KeepResult::StorageFailed;
+                break;
             default:
                 keep = KeepResult::Invalid;
                 break;
@@ -373,13 +396,13 @@ bool WifiProvisioner::isConnected() const {
     return WiFi.status() == WL_CONNECTED;
 }
 
-void WifiProvisioner::resetCredentials() {
+bool WifiProvisioner::resetCredentials() {
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    networks_.clear();
-    session_    = {};
-    hasSession_ = false;
+    const bool cleared = networks_.clear();
+    session_           = {};
+    hasSession_        = false;
     xSemaphoreGive(mutex_);
-    wm.resetSettings();
+    return cleared;
 }
 
 void WifiProvisioner::logStatusChange() {

@@ -39,7 +39,8 @@ void writeNetworks(JsonDocument& doc, const WifiSnapshot& snap) {
     JsonArray networks = doc["networks"].to<JsonArray>();
     for (uint8_t i = 0; i < snap.count; i++) {
         JsonObject net = networks.add<JsonObject>();
-        net["ssid"]    = snap.ssids[i];
+        // A char array would be stored by pointer, like a literal; const char* is copied.
+        net["ssid"] = static_cast<const char*>(snap.ssids[i]);
     }
     writeOptional(doc, "session", snap.session);
     writeOptional(doc, "connected", snap.connected);
@@ -55,7 +56,7 @@ Result parseAdd(JsonObjectConst obj, const char*& ssid, const char*& password) {
         return {false, "password must be a string"};
     }
     ssid     = obj["ssid"].as<const char*>();
-    password = pass.isNull() ? "" : pass.as<const char*>();
+    password = pass.isNull() ? nullptr : pass.as<const char*>();
     return {true, nullptr};
 }
 

@@ -45,16 +45,30 @@ struct WifiSnapshot {
 
 // Persistent, user-curated list of Wi-Fi networks in insertion order. The order is
 // never changed by connecting, so the list is only written when it is edited.
+// Every edit is saved to NVS as one record before it takes effect: if the save fails
+// or power is lost, the previous list stays intact.
 // Fixed storage, no heap. Not thread-safe: callers serialize access.
 class KnownNetworks {
   public:
-    enum class AddResult : uint8_t { Added, Updated, Full, NotFound, Invalid };
+    enum class AddResult : uint8_t {
+        Added,
+        Updated,
+        Full,
+        NotFound,
+        Invalid,
+        PasswordRequired,
+        StorageFailed
+    };
+    enum class ForgetResult : uint8_t { Forgotten, NotFound, StorageFailed };
 
-    // Read the list from NVS, dropping any malformed entries.
+    // Read the list from NVS, dropping any malformed entries. A list saved by older
+    // firmware (one key per field) is converted once.
     void load();
 
     // Append a network, or update its password in place if the SSID is already
-    // known. Returns Full (changing nothing) when the list is full. Persists.
+    // known. A null password means none was given: a new network is saved as open, but
+    // a known one returns PasswordRequired rather than losing its password. Returns
+    // Full (changing nothing) when the list is full. Persists.
     AddResult add(const char* ssid, const char* password);
 
     // Overwrite the entry for oldSsid in place with a new network, keeping its
@@ -62,24 +76,41 @@ class KnownNetworks {
     // Returns NotFound if oldSsid is not in the list. Persists.
     AddResult replace(const char* oldSsid, const char* ssid, const char* password);
 
-    // Remove a network. Returns false if it was not known. Persists.
-    bool forget(const char* ssid);
+    // Remove a network. Persists. NVS only marks replaced data as erased, so an old
+    // password can stay readable in a flash dump until its page is reclaimed.
+    ForgetResult forget(const char* ssid);
 
-    // Remove every network. Persists.
-    void clear();
+    // Remove every network. Returns false, changing nothing, if storage failed. The
+    // note on forget() about flash dumps applies here too.
+    bool clear();
 
     // Index of the SSID in the list, or -1.
     int find(const char* ssid) const;
 
-    uint8_t count() const { return count_; }
-    const KnownNetwork& at(uint8_t index) const { return nets_[index]; }
+    // True if load() found a list, even an empty one. Tells a device whose networks
+    // were all forgotten from one that never had a list.
+    bool wasStored() const { return wasStored_; }
+
+    uint8_t count() const { return list_.count; }
+    const KnownNetwork& at(uint8_t index) const { return list_.nets[index]; }
 
     static bool validSsid(const char* ssid);
     static bool validPassword(const char* password);
 
   private:
-    void save() const;
+    // Stored in NVS as is. Bump LIST_VERSION in the .cpp if the layout changes.
+    struct List {
+        uint8_t version;
+        uint8_t count;
+        KnownNetwork nets[MAX_KNOWN_NETWORKS];
+    };
 
-    KnownNetwork nets_[MAX_KNOWN_NETWORKS] = {};
-    uint8_t count_                         = 0;
+    // Save next and, only if that worked, make it the current list.
+    bool commit(List& next);
+    static void appendIfValid(List& list, const KnownNetwork& net);
+    static List readLegacy();
+    static void removeLegacy();
+
+    List list_      = {};
+    bool wasStored_ = false;
 };

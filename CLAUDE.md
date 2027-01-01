@@ -66,14 +66,17 @@ Decoupled layers; lamp behavior never depends on the network.
 - `KnownNetworks`: up to 5 saved Wi-Fi networks in NVS namespace `tlwifi`, in
   stable insertion order. **Never reordered or auto-evicted**: connecting writes
   nothing; the list is only written when edited (add/replace/forget). A full list
-  returns `Full`. Fixed storage, no Wi-Fi deps, unit-tested.
+  returns `Full`. Saved as one versioned NVS record, so a power cut or failed write
+  leaves the old list intact; edits report `StorageFailed`. `load()` converts the older
+  one-key-per-field format once. Fixed storage, no Wi-Fi deps, unit-tested.
 - `WifiProvisioner`: non-blocking state machine: async scan → connect to the
   strongest known network in range → else WiFiManager portal `TrafficLight-Setup`.
   Portal saves are **appended** to `KnownNetworks`; if the list is full, the network
   becomes a RAM-only **session network** (used until reboot, also a rescan
-  candidate) that the user can persist via `keepSessionNetwork(replaceSsid)`. `WiFi.persistent
-  (false)`: the list is the only store (a pre-existing core-saved network is migrated
-  once, then the core slot is wiped). `resetCredentials()` clears the list. In the
+  candidate) that the user can persist via `keepSessionNetwork(replaceSsid)`. The
+  list is the only store: `begin()` wipes the core's own NVS slot, then switches the
+  driver to RAM storage. The slot is adopted first only if no list was ever stored, so
+  a forgotten network cannot come back. `resetCredentials()` clears the list. In the
   `Portal` state it rescans every `WIFI_PORTAL_RESCAN_MS` (async, portal stays up) and
   leaves for a saved network in range; skipped while a station is on the AP or there
   are no candidates. The first rescan waits `WIFI_PORTAL_GRACE_MS` for a
@@ -142,7 +145,8 @@ POST containing `mode` (the web UI's Save always does). A settings POST without
 - `/api/settings` (GET/POST JSON): full config incl. mode.
 - `/api/wifi` (GET) lists saved SSIDs, the session network, and the connected SSID.
   POST JSON `/api/wifi/{add,forget,keep}` edit the list (409 full, 404 unknown, 400
-  invalid). POST `/api/wifi/reset` returns 202; `loop()` then forgets all and restarts.
+  invalid or an already saved SSID without a password, 500 flash write failed). POST
+  `/api/wifi/reset` returns 202; `loop()` then forgets all and restarts.
 
 Durations clamp to 100..600000 ms server-side.
 
